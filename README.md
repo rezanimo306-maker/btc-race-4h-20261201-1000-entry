@@ -16,20 +16,30 @@ Two sleeves share the single allowed position, tracked separately inside the
 bot:
 
 - **Trend core.** Enters on a Donchian breakout (close at or above the
-  trailing 20-bar high) while price is above its 60-bar EMA. Entries and
-  exits are split into two tranches on consecutive bars. The core adds size
-  as the trade works (+30 bps, then +70 bps from average entry, capped at
-  85% of equity) and exits on a −100 bps hard stop, a 90 bps trailing stop
-  from the peak close since entry, or a break of the trailing 10-bar low.
-- **Scalp sleeve.** Small, fast trades on an EMA(4)/EMA(10) cross in the
-  direction of the 60-bar EMA trend: buy on the cross up, exit on the cross
-  back, a +40 bps take-profit, a −35 bps stop, or after 15 bars. Sized at
-  ~15% of equity per trade (minimum 100 USDC), so the round-trip cost stays
-  low while the bot keeps trading often enough for a scalp race.
+  trailing 15-bar high) while price is above its 60-bar EMA. Entries and
+  exits are split into two tranches on consecutive bars; the initial entry
+  is 50% of equity (volatility-scaled). The core adds size as the trade
+  works (+30 bps, then +70 bps from average entry, capped at 85% of equity)
+  and exits on a −150 bps hard stop, a 120 bps trailing stop from the peak
+  close since entry, or a break of the trailing 8-bar low.
+- **Scalp sleeve.** Small, fast trades on an EMA(4)/EMA(10) cross while
+  price is above its 34-bar EMA: buy on the cross up, exit on the cross
+  back, a +80 bps take-profit, a −35 bps stop, a 30 bps trailing stop from
+  the post-entry peak, or after 18 bars. Sized at ~10% of equity per trade
+  (minimum 110 USDC). When the scalp is the whole position, its exit is
+  split into two sells in one reply — 102 USDC worth, then the exact
+  remainder (exempt from the minimum notional because it empties the
+  position).
+- **Pace guard.** If filled orders fall behind one per 8 bars since
+  warmup, a scalp entry is forced even without a cross or trend
+  confirmation, so a quiet 240-bar window still clears the race's
+  minimum-trade guardrail.
 
 Sizing is volatility-aware: both sleeves scale down when recent 1-minute
-volatility runs hot. Everything is deterministic — no clock, no randomness,
-no network; the same bars always produce the same orders.
+volatility runs hot, and a 120 USDC cash reserve is kept back from core
+buys so the scalp sleeve can always trade. Everything is deterministic —
+no clock, no randomness, no network; the same bars always produce the same
+orders.
 
 ## Run it
 

@@ -1,34 +1,40 @@
-// ScalpGate — long-only cbBTC scalp bot for make.fun's 4-hour BTC scalp race.
+// ScalpGate R2 — long-only cbBTC scalp bot for make.fun's 4-hour BTC scalp race.
 // Protocol: agent-fun/bars-replay/v1 (newline-delimited JSON on stdin/stdout).
 // Two sleeves share the single allowed position:
 //   core  — Donchian breakout trend rider, split entries/exits, staged adds
 //   scalp — fast EMA-cross trades in the direction of the slower trend
-// Deterministic: no clock, no randomness, no network, no files.
+// A pace guard forces a scalp entry whenever filled orders fall behind one
+// per 8 bars since warmup, so a dead window still clears the trade-count
+// guardrail. Deterministic: no clock, no randomness, no network, no files.
 
 const SYMBOL = "CBBTC";
 
 // ---- strategy parameters ----
-const WARMUP_BARS = 35;
+const WARMUP_BARS = 25;
 const TREND_EMA = 60; // core trend filter (close above it)
 const SCALP_TREND_EMA = 34; // scalp trend filter
 const CORE_ENTRY_N = 15; // Donchian entry: trailing high window
 const CORE_EXIT_N = 8; // Donchian exit: trailing low window
-const CORE_STOP_BPS = 100; // hard stop from average entry
-const CORE_TRAIL_BPS = 90; // trailing stop from peak close
-const CORE_FRAC_BPS = 7500; // initial core size, share of equity
+const CORE_STOP_BPS = 150; // hard stop from average entry
+const CORE_TRAIL_BPS = 120; // trailing stop from peak close
+const CORE_FRAC_BPS = 5000; // initial core size, share of equity
 const CORE_CAP_BPS = 8500; // max core value, share of equity
 const ADD_FRAC_BPS = 2000; // each staged add, share of equity
 const ADD1_BPS = 30; // first add trigger (gain from avg entry)
 const ADD2_BPS = 70; // second add trigger
 const CORE_COOLDOWN = 5; // bars to wait after a core exit
-const RESERVE_UNITS = 170_000_000n; // cash kept back for the scalp sleeve
-const SCALP_FAST = 5;
-const SCALP_SLOW = 13;
-const SCALP_TP_BPS = 40;
+const RESERVE_UNITS = 120_000_000n; // cash kept back for the scalp sleeve
+const SCALP_FAST = 4;
+const SCALP_SLOW = 10;
+const SCALP_TP_BPS = 80;
 const SCALP_STOP_BPS = 35;
-const SCALP_MAX_HOLD = 15; // bars
+const SCALP_TRAIL_BPS = 30; // trailing stop from post-entry peak close
+const SCALP_MAX_HOLD = 18; // bars
 const SCALP_COOLDOWN = 1;
 const SCALP_FRAC_BPS = 1000; // scalp size, share of equity
+const SPLIT_MIN_UNITS = 105_000_000n; // split a scalp exit at/above this value
+const SPLIT_FIRST_UNITS = 102_000_000n; // first tranche of a split scalp exit
+const PACE_BARS = 8; // keep at least one fill per this many bars after warmup
 const VOL_WINDOW = 30;
 const VOL_REF = 0.0007; // 1-minute return stdev reference
 const VOL_FLOOR = 0.5; // minimum vol scale
@@ -81,6 +87,7 @@ let warmupBars = WARMUP_BARS;
 
 let barIndex = -1; // counts batches that carried a CBBTC bar
 let orderSeq = 0;
+let fillsCount = 0; // filled orders so far (drives the pace guard)
 
 // indicators (floats; deterministic IEEE-754 arithmetic)
 let closes: number[] = [];
@@ -106,6 +113,7 @@ let exitTranche2 = 0n; // qty still to sell for a split core exit
 // scalp sleeve
 let scalpQty = 0n;
 let scalpEntry = 0; // fill price of the open scalp
+let scalpPeak = 0; // highest close since scalp entry
 let scalpHold = 0; // bars held
 let scalpCooldown = 0;
 
@@ -122,6 +130,13 @@ function positionValue(qty: bigint, closeRaw: bigint): bigint {
   // qty(10^qtyScale) * price(10^priceScale) -> quote units (10^quoteScale)
   const shift = BigInt(qtyScale + priceScale - quoteScale);
   return (qty * closeRaw) / 10n ** shift;
+}
+
+// Raw qty worth `units` quote units at the given raw price (truncated).
+function qtyForUnits(units: bigint, closeRaw: bigint): bigint {
+  if (closeRaw === 0n) return 0n;
+  const shift = BigInt(qtyScale + priceScale - quoteScale);
+  return (units * 10n ** shift) / closeRaw;
 }
 
 function volScale(): number {
@@ -147,6 +162,7 @@ function nextId(prefix: string): string {
 function applyFills(fills: Fill[]): void {
   for (const f of fills) {
     if (f.status !== "filled") continue;
+    fillsCount += 1;
     const qty = BigInt(f.qty);
     const price = toPrice(f.price);
     if (f.client_id.startsWith("c")) {
@@ -168,12 +184,14 @@ function applyFills(fills: Fill[]): void {
       if (f.side === "buy") {
         scalpQty += qty;
         scalpEntry = price;
+        scalpPeak = price;
         scalpHold = 0;
       } else {
         scalpQty -= qty;
         if (scalpQty <= 0n) {
           scalpQty = 0n;
           scalpEntry = 0;
+          scalpPeak = 0;
         }
       }
     }
@@ -192,6 +210,7 @@ function reconcile(accountQty: bigint): void {
   if (scalpQty <= 0n) {
     scalpQty = 0n;
     scalpEntry = 0;
+    scalpPeak = 0;
   }
   if (excess > 0n) {
     if (coreQty > 0n) {
@@ -344,21 +363,40 @@ function decide(account: Account, closeRaw: bigint): Order[] {
   // ---- scalp sleeve ----
   if (scalpQty > 0n && scalpEntry > 0) {
     scalpHold += 1;
+    if (close > scalpPeak) scalpPeak = close;
     const chgBps = (close / scalpEntry - 1) * 10000;
+    const trailBps = scalpPeak > 0 ? (close / scalpPeak - 1) * 10000 : 0;
     if (
       chgBps >= SCALP_TP_BPS ||
       chgBps <= -SCALP_STOP_BPS ||
+      trailBps <= -SCALP_TRAIL_BPS ||
       dnCount >= 1 ||
       scalpHold >= SCALP_MAX_HOLD
     ) {
       const val = positionValue(scalpQty, closeRaw);
       const empties = scalpQty === accountQty;
       if (val >= minNotional || empties) {
-        if (sell("s", scalpQty)) scalpCooldown = SCALP_COOLDOWN;
+        if (empties && val >= SPLIT_MIN_UNITS) {
+          // Two sells in one reply: $102 worth, then the exact remainder
+          // (exempt from the minimum notional because it empties).
+          const q1 = qtyForUnits(SPLIT_FIRST_UNITS, closeRaw);
+          if (q1 > 0n && q1 < scalpQty) {
+            const a = sell("s", q1);
+            const b = sell("s", scalpQty - q1);
+            if (a || b) scalpCooldown = SCALP_COOLDOWN;
+          } else if (sell("s", scalpQty)) {
+            scalpCooldown = SCALP_COOLDOWN;
+          }
+        } else if (sell("s", scalpQty)) {
+          scalpCooldown = SCALP_COOLDOWN;
+        }
       }
     }
   } else if (scalpQty === 0n && scalpCooldown === 0 && barIndex >= warmupBars) {
-    if (upCount >= 1 && scalpTrendUp) {
+    const crossEntry = upCount === 1 && scalpTrendUp;
+    const paceBehind =
+      fillsCount < Math.floor((barIndex + 1 - warmupBars) / PACE_BARS);
+    if (crossEntry || paceBehind) {
       let amt = (equity * BigInt(SCALP_FRAC_BPS) * BigInt(Math.round(scale * 10000))) / 100_000_000n;
       const floor = (minNotional * 11n) / 10n;
       if (amt < floor) amt = floor;
