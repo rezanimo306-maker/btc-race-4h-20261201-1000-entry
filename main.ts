@@ -1,40 +1,44 @@
-// ScalpGate R2 — long-only cbBTC scalp bot for make.fun's 4-hour BTC scalp race.
+// ScalpGate R3 — long-only cbBTC scalp bot for make.fun's 4-hour BTC scalp race.
 // Protocol: agent-fun/bars-replay/v1 (newline-delimited JSON on stdin/stdout).
 // Two sleeves share the single allowed position:
-//   core  — Donchian breakout trend rider, split entries/exits, staged adds
+//   core  — Donchian breakout trend rider, split entries/exits, staged adds,
+//           trailing stop measured from the highest bar high since entry
 //   scalp — fast EMA-cross trades in the direction of the slower trend
 // A pace guard forces a scalp entry whenever filled orders fall behind one
-// per 8 bars since warmup, so a dead window still clears the trade-count
-// guardrail. Deterministic: no clock, no randomness, no network, no files.
+// per 8 bars since the start, so a dead window still clears the trade-count
+// guardrail. The cash reserve kept back from core buys sits just above the
+// minimum notional: when the core is fully deployed the scalp sleeve cycles
+// at minimum size instead of spending the trend trade's capital.
+// Deterministic: no clock, no randomness, no network, no files.
 
 const SYMBOL = "CBBTC";
 
 // ---- strategy parameters ----
-const WARMUP_BARS = 25;
+const WARMUP_BARS = 20;
 const TREND_EMA = 60; // core trend filter (close above it)
-const SCALP_TREND_EMA = 34; // scalp trend filter
+const SCALP_TREND_EMA = 50; // scalp trend filter
 const CORE_ENTRY_N = 15; // Donchian entry: trailing high window
 const CORE_EXIT_N = 8; // Donchian exit: trailing low window
 const CORE_STOP_BPS = 150; // hard stop from average entry
-const CORE_TRAIL_BPS = 120; // trailing stop from peak close
+const CORE_TRAIL_BPS = 125; // trailing stop from peak bar high
 const CORE_FRAC_BPS = 5000; // initial core size, share of equity
 const CORE_CAP_BPS = 8500; // max core value, share of equity
 const ADD_FRAC_BPS = 2000; // each staged add, share of equity
 const ADD1_BPS = 30; // first add trigger (gain from avg entry)
 const ADD2_BPS = 70; // second add trigger
 const CORE_COOLDOWN = 5; // bars to wait after a core exit
-const RESERVE_UNITS = 120_000_000n; // cash kept back for the scalp sleeve
+const RESERVE_UNITS = 102_000_000n; // cash kept back for the scalp sleeve
 const SCALP_FAST = 4;
 const SCALP_SLOW = 10;
-const SCALP_TP_BPS = 80;
+const SCALP_TP_BPS = 150;
 const SCALP_STOP_BPS = 35;
-const SCALP_TRAIL_BPS = 30; // trailing stop from post-entry peak close
-const SCALP_MAX_HOLD = 18; // bars
+const SCALP_TRAIL_BPS = 20; // trailing stop from post-entry peak close
+const SCALP_MAX_HOLD = 16; // bars
 const SCALP_COOLDOWN = 1;
 const SCALP_FRAC_BPS = 1000; // scalp size, share of equity
 const SPLIT_MIN_UNITS = 105_000_000n; // split a scalp exit at/above this value
 const SPLIT_FIRST_UNITS = 102_000_000n; // first tranche of a split scalp exit
-const PACE_BARS = 8; // keep at least one fill per this many bars after warmup
+const PACE_BARS = 8; // keep at least one fill per this many bars since the start
 const VOL_WINDOW = 30;
 const VOL_REF = 0.0007; // 1-minute return stdev reference
 const VOL_FLOOR = 0.5; // minimum vol scale
@@ -104,7 +108,7 @@ let dnCount = 0; // consecutive bars with emaFast < emaSlow
 // core sleeve
 let coreQty = 0n;
 let coreCost = 0n; // sum of buy notionals, reduced proportionally on sells
-let corePeak = 0; // highest close since core entry
+let corePeak = 0; // highest bar high since core entry
 let coreStage = 0; // 0 flat, 1 entered, 2 after first add, 3 after second add
 let coreCooldown = 0;
 let buyTranche2 = 0n; // notional still to buy for a split core entry
@@ -314,7 +318,8 @@ function decide(account: Account, closeRaw: bigint): Order[] {
 
   // ---- core sleeve ----
   if (coreQty > 0n && exitTranche2 === 0n) {
-    if (close > corePeak) corePeak = close;
+    const barHigh = highs[highs.length - 1];
+    if (barHigh > corePeak) corePeak = barHigh;
     const avgEntry =
       Number(coreCost) / 10 ** quoteScale / (Number(coreQty) / 10 ** qtyScale);
     const chgBps = (close / avgEntry - 1) * 10000;
@@ -394,8 +399,7 @@ function decide(account: Account, closeRaw: bigint): Order[] {
     }
   } else if (scalpQty === 0n && scalpCooldown === 0 && barIndex >= warmupBars) {
     const crossEntry = upCount === 1 && scalpTrendUp;
-    const paceBehind =
-      fillsCount < Math.floor((barIndex + 1 - warmupBars) / PACE_BARS);
+    const paceBehind = fillsCount < Math.floor((barIndex + 1) / PACE_BARS);
     if (crossEntry || paceBehind) {
       let amt = (equity * BigInt(SCALP_FRAC_BPS) * BigInt(Math.round(scale * 10000))) / 100_000_000n;
       const floor = (minNotional * 11n) / 10n;
